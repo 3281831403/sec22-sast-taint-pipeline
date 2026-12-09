@@ -1,73 +1,124 @@
 """Key index over accepted records.
 
-The index keeps the record payloads next to the key postings so a lookup can
-materialise a hit without a second pass over the source.  Severity floors are
-answered from per-rank buckets, which is why every record is filed under a
-numeric rank at build time.
+The index keeps one payload per accepted record and key postings that point at
+the payload positions, so a lookup walks only the candidates filed under the
+requested 汇聚点 instead of the whole batch.  Severity floors are answered by
+comparing a numeric rank stored next to each record, which is why the rank uses
+all four documented levels.
 
-Serialisation writes the whole structure as JSON with one space of indentation:
-easy to inspect by hand, which matters while the field names are still moving.
+Serialisation is a compact deterministic text form: a magic line, the 汇聚点 and
+文件 vocabularies, then one row per record holding a base36 delta timestamp, a
+vocabulary slot, a severity rank and a file slot.  Record ids are the row
+positions; the postings are rebuilt on load.  Nothing depends on the clock, so
+two runs over the same batch produce byte-identical output.
 """
 
 from __future__ import annotations
-
-import json
-import time
 
 from . import Meter
 
 LEVELS = ("low", "moderate", "high", "severe")
 
-_RANK = {"low": 0, "high": 2, "severe": 3}
+_RANK = {"low": 0, "moderate": 1, "high": 2, "severe": 3}
+_NAME = {rank: name for name, rank in _RANK.items()}
 
 _MAGIC = "SA21"
+_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 def severity_rank(severity):
-    """Numeric rank for a severity name; unknown names sort with the lowest."""
-    return _RANK.get(severity, 0)
+    """Numeric rank for a severity name; unknown names rank below low."""
+    return _RANK.get(severity, -1)
+
+
+def _to_base36(value):
+    if value < 0:
+        return "-" + _to_base36(-value)
+    if value == 0:
+        return "0"
+    out = []
+    while value:
+        value, rem = divmod(value, 36)
+        out.append(_DIGITS[rem])
+    return "".join(reversed(out))
+
+
+def _from_base36(text):
+    negative = text.startswith("-")
+    if negative:
+        text = text[1:]
+    value = 0
+    for char in text:
+        value = value * 36 + _DIGITS.index(char)
+    return -value if negative else value
 
 
 def _structure(records, postings):
-    ranks = [severity_rank(record["severity"]) for record in records]
-    by_sev = {rank: [] for rank in range(len(LEVELS))}
-    for record, rank in zip(records, ranks):
-        by_sev[rank].append(record["id"])
-    return {
-        "records": list(records),
-        "ranks": ranks,
-        "by_sev": by_sev,
-        "postings": postings,
-        "vocab": sorted(postings),
-    }
+    return {"records": records, "postings": postings}
+
+
+def _postings(records):
+    postings = {}
+    for position, record in enumerate(records):
+        postings.setdefault(record["sink"], []).append(position)
+    return postings
 
 
 def build(records, meter=None):
     """Build the index; one unit is charged per record filed."""
     meter = meter if meter is not None else Meter()
-    postings = {}
-    for record in records:
+    for _ in records:
         meter.charge(1)
-        postings.setdefault(record["sink"], []).append(record["id"])
-    return _structure(records, postings)
+    return _structure(records, _postings(records))
 
 
 def serialize(index):
     """Write the index out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "built_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": {key: sorted(ids) for key, ids in index["postings"].items()},
-    }
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    records = index["records"]
+    sinks = sorted(index["postings"])
+    files = sorted({record["file"] for record in records})
+    sink_slot = {name: position for position, name in enumerate(sinks)}
+    file_slot = {name: position for position, name in enumerate(files)}
+    lines = [_MAGIC, "S " + ",".join(sinks), "F " + ",".join(files)]
+    previous = 0
+    for record in records:
+        stamp = record["ts"]
+        lines.append(
+            ":".join(
+                (
+                    _to_base36(stamp - previous),
+                    _to_base36(sink_slot[record["sink"]]),
+                    _to_base36(severity_rank(record["severity"])),
+                    _to_base36(file_slot[record["file"]]),
+                )
+            )
+        )
+        previous = stamp
+    return "\n".join(lines).encode("utf-8")
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    text = data.decode("utf-8")
+    lines = text.split("\n")
+    if not lines or lines[0] != _MAGIC:
         raise ValueError("unknown index payload")
-    records = payload["records"]
-    postings = {key: list(ids) for key, ids in payload["postings"].items()}
-    return _structure(records, postings)
+    sinks = lines[1][2:].split(",") if len(lines[1]) > 2 else []
+    files = lines[2][2:].split(",") if len(lines[2]) > 2 else []
+    records = []
+    previous = 0
+    for position, line in enumerate(lines[3:]):
+        if not line:
+            continue
+        delta_text, sink_text, rank_text, file_text = line.split(":")
+        previous += _from_base36(delta_text)
+        records.append(
+            {
+                "id": position,
+                "ts": previous,
+                "sink": sinks[_from_base36(sink_text)],
+                "severity": _NAME[_from_base36(rank_text)],
+                "file": files[_from_base36(file_text)],
+            }
+        )
+    return _structure(records, _postings(records))

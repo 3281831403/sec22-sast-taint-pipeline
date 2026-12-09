@@ -1,43 +1,49 @@
 """Bounded store for assembled result lists.
 
-The store is keyed by an opaque string the caller builds.  When the store is
-full one resident is dropped so a burst of distinct conditions cannot grow it
-without bound; picking the victim at random keeps admission unbiased when the
-popularity of conditions shifts, which is the common shape of an 静态污点分析
-load.
+The store is a small LRU keyed by the validated condition tuple.  Moving a
+resident to the end on a hit means the store always evicts the condition that
+has gone unused the longest, so a burst of distinct conditions cannot grow it
+without bound and a working set that repeats is answered from memory.
 
-Values are handed back exactly as they were stored.
+Values are stored and returned by copy: the caller owns its list and a mutation
+on it can never change what a later lookup sees.
 """
 
 from __future__ import annotations
 
-import random
+from collections import OrderedDict
 
 
 class Cache:
     """A small key/value store with bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
-        self._data = {}
+        self.capacity = max(0, int(capacity))
+        self._data = OrderedDict()
         self.hits = 0
         self.misses = 0
 
     def get(self, key):
-        if key in self._data:
-            self.hits += 1
-            return self._data[key]
-        self.misses += 1
-        return None
+        try:
+            value = self._data.pop(key)
+        except KeyError:
+            self.misses += 1
+            return None
+        self._data[key] = value
+        self.hits += 1
+        return [dict(item) for item in value]
 
     def put(self, key, value):
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(random.choice(victims))
-        self._data[key] = value
+        if self.capacity <= 0:
+            return
+        if key in self._data:
+            self._data.pop(key)
+        elif len(self._data) >= self.capacity:
+            self._data.popitem(last=False)
+        self._data[key] = [dict(item) for item in value]
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
 
     def keys(self):
-        return sorted(self._data, key=repr)
+        return list(self._data)
