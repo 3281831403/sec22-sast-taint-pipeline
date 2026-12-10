@@ -4,9 +4,9 @@
 against; ``search`` answers one condition; ``summarize`` and ``text`` expose the
 run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+The intake validates the whole batch in one pass and assigns ids in acceptance
+order.  A condition is validated before any counter, cache entry or summary
+field can move, so a rejected request leaves the state exactly as it was.
 """
 
 from __future__ import annotations
@@ -23,14 +23,9 @@ DEFAULT_CAPACITY = 8
 
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of raw lines."""
-    meter = meter if meter is not None else Meter()
-    records = []
-    reasons = {}
-    for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
+    if meter is None:
+        meter = Meter()
+    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
     for position, record in enumerate(records):
         record["id"] = position
     index_obj = index_mod.build(records, meter=meter)
@@ -41,8 +36,8 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": sum(reasons.values()),
             "reject_reasons": reasons,
             "requests": 0,
             "hits": 0,
@@ -51,8 +46,17 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def search(state, spec):
-    """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
-    hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
+    """Answer one condition; ``{"ok": bool, "hits": [...]}``.
+
+    An invalid condition is reported with ``ok=False`` and an empty hit list
+    and leaves every counter and cache resident untouched.
+    """
+    ok, _reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "hits": []}
+    hits = query_mod.run(
+        state["index"], state["cache"], spec, meter=state["meter"]
+    )
     state["stats"]["requests"] += 1
     state["stats"]["hits"] += len(hits)
     return {"ok": True, "hits": hits}
